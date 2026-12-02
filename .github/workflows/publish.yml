@@ -38,7 +38,9 @@ on:
 # an identity token.
 permissions: {}
 
-# Two releases must never interleave, and a release that has started must finish.
+# Runs for the same ref (the same tag, or the same branch) never overlap, and a release that
+# has started must finish. Different tags are different refs and are not serialised; a shared
+# group is not used because GitHub drops a pending run when a newer one joins the group.
 concurrency:
   group: publish-${{ github.ref }}
   cancel-in-progress: false
