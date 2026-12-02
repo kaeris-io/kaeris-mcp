@@ -24,6 +24,7 @@ on:
     tags: ['v*']
     # Path filters are not evaluated for tags, so a tag always runs. A branch runs only when
     # this file itself changed — that is the dry run of a change to the release process.
+    # Other branch pushes do not run it; for those, use Run workflow with target dry-run.
     branches: ['**']
     paths: ['.github/workflows/publish.yml']
   workflow_dispatch:
