@@ -1,0 +1,275 @@
+# Release of `kaeris-mcp` to PyPI from a version tag, with no stored tokens.
+#
+# PyPI trusts this exact file through OpenID Connect ("trusted publishing"): GitHub mints a
+# short-lived identity token for the job, PyPI checks that it was issued to
+# kaeris-io/kaeris-mcp, workflow publish.yml, environment pypi, and only then accepts the
+# upload. There is no API token to leak, rotate or forget on a laptop. The registry-side
+# settings and the release steps are in docs/TRUSTED-PUBLISHING.md of kaeris-io/kaeris-cli,
+# which releases the same way.
+#
+# What runs when:
+#   tag v*            build -> pypi                 a release
+#   push to a branch  build only                    only when this file changed: a dry run
+#                                                   of the release that publishes nothing
+#   manual, dry-run   build only
+#   manual, testpypi  build -> testpypi             a rehearsal on test.pypi.org under a
+#                                                   X.Y.Z.devN version
+#
+# The build is one job and the upload is another, so the files that get published are the
+# exact files that were tested, and a failure anywhere before the upload publishes nothing.
+name: publish
+
+on:
+  push:
+    tags: ['v*']
+    # Path filters are not evaluated for tags, so a tag always runs. A branch runs only when
+    # this file itself changed — that is the dry run of a change to the release process.
+    branches: ['**']
+    paths: ['.github/workflows/publish.yml']
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'dry-run builds and checks only; testpypi also uploads a .devN build to test.pypi.org'
+        type: choice
+        options: [dry-run, testpypi]
+        default: dry-run
+
+# Nothing by default. Each job asks for what it needs, and only the upload jobs may request
+# an identity token.
+permissions: {}
+
+# Two releases must never interleave, and a release that has started must finish.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The job never pushes; a token left in .git/config is only something to steal.
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      # The version lives in four places: the package metadata, the module, and twice in
+      # server.json, which the MCP Registry reads to point at the PyPI package. A release where
+      # they disagree advertises a version in the registry that pip cannot find, and PyPI never
+      # lets the same version be uploaded twice to fix it. On a tag they must also equal the
+      # tag, so "v0.2.19" can never publish 0.2.18.
+      - name: Versions agree (and match the tag)
+        run: |
+          python - <<'PY'
+          import json, os, re, sys, tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              pyproject = tomllib.load(f)["project"]["version"]
+          with open("kaeris_mcp/__init__.py", encoding="utf-8") as f:
+              m = re.search(r'^__version__\s*=\s*"([^"]+)"', f.read(), re.M)
+          init = m.group(1) if m else None
+          with open("server.json", encoding="utf-8") as f:
+              server = json.load(f)
+
+          found = {"pyproject.toml": pyproject, "kaeris_mcp/__init__.py": init,
+                   "server.json version": server.get("version"),
+                   "server.json packages[0].version": server["packages"][0].get("version")}
+          for path, value in found.items():
+              print(f"{path:32} {value}")
+          if len(set(found.values())) != 1:
+              print("::error::the version differs between files; set the same X.Y.Z in all four places")
+              sys.exit(1)
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag = ref[len("refs/tags/v"):]
+              if tag != pyproject:
+                  print(f"::error::tag v{tag} does not match the version in the files ({pyproject}); "
+                        "bump the files and tag that commit, or delete the tag")
+                  sys.exit(1)
+              print(f"tag v{tag} matches")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"EXPECTED_VERSION={pyproject}\n")
+          PY
+
+      # PyPI never takes the same version twice; asking first gives a clear message instead of
+      # a failed upload at the end.
+      - name: On a tag, the version is still free on PyPI
+        if: env.IS_RELEASE == 'true'
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/kaeris-mcp/$EXPECTED_VERSION/json")
+          echo "PyPI kaeris-mcp $EXPECTED_VERSION: HTTP $code"
+          if [ "$code" != 404 ]; then
+            echo "::error::kaeris-mcp $EXPECTED_VERSION already exists on PyPI (or PyPI did not answer); bump the version"
+            exit 1
+          fi
+
+      - name: Install the build and test tools
+        run: python -m pip install --upgrade pip build twine pytest
+
+      # The tests import the server, so they need its runtime dependencies: the MCP SDK and the
+      # `kaeris` package. They are installed exactly as pyproject.toml declares them.
+      #
+      # This server is usually released right after a `kaeris` release it depends on, and for
+      # a while the declared floor (kaeris>=X.Y.Z) may not be on PyPI yet. On a branch or a
+      # manual run that is expected, so the newest `kaeris` on PyPI is used instead, with a
+      # warning, and the suite shows whether that is enough. On a tag it is not acceptable:
+      # a release whose dependency cannot be installed is broken for every user, so it stops.
+      - name: Install the runtime dependencies
+        run: |
+          python - > "$RUNNER_TEMP/requirements.txt" <<'PY'
+          import tomllib
+          with open("pyproject.toml", "rb") as f:
+              print("\n".join(tomllib.load(f)["project"]["dependencies"]))
+          PY
+          cat "$RUNNER_TEMP/requirements.txt"
+          if python -m pip install -r "$RUNNER_TEMP/requirements.txt"; then
+            exit 0
+          fi
+          if [ "$IS_RELEASE" = true ]; then
+            echo "::error::the dependencies declared in pyproject.toml are not installable from PyPI; release them first"
+            exit 1
+          fi
+          echo "::warning::declared dependencies are not on PyPI yet; testing against the newest kaeris on PyPI"
+          grep -v '^kaeris' "$RUNNER_TEMP/requirements.txt" > "$RUNNER_TEMP/requirements-nokaeris.txt"
+          python -m pip install -r "$RUNNER_TEMP/requirements-nokaeris.txt" kaeris
+
+      - name: Test suite
+        run: python -m pytest -q
+
+      # TestPyPI, like PyPI, never accepts the same version twice, so a rehearsal that reused
+      # X.Y.Z would work once and then fail forever. X.Y.Z.devN (N = this workflow's run
+      # number) is a fresh, valid PEP 440 version on every rehearsal, sorts below X.Y.Z, and
+      # never reaches the real index: the rewrite happens only in this job's checkout.
+      # server.json is not part of the package and keeps X.Y.Z.
+      - name: Rewrite the version for TestPyPI
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python - <<'PY'
+          import os, re
+
+          base = os.environ["EXPECTED_VERSION"]
+          dev = f"{base}.dev{os.environ['RUN_NUMBER']}"
+          for path, pattern in (("pyproject.toml", r'^version = "[^"]+"'),
+                                ("kaeris_mcp/__init__.py", r'^__version__ = "[^"]+"')):
+              with open(path, encoding="utf-8") as f:
+                  text = f.read()
+              new, n = re.subn(pattern, lambda m: m.group(0).split('"')[0] + f'"{dev}"', text,
+                               count=1, flags=re.M)
+              if n != 1:
+                  raise SystemExit(f"::error::no version line found in {path}")
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(new)
+              print(f"{path}: {base} -> {dev}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"EXPECTED_VERSION={dev}\n")
+          PY
+
+      - name: Build the sdist and the wheel
+        run: python -m build
+
+      # --strict also fails on warnings, e.g. a README PyPI would render as plain text.
+      - name: Metadata must be valid for PyPI
+        run: twine check --strict dist/*
+
+      # What users get is the wheel, not the source tree. It is installed alone (--no-deps)
+      # into a fresh venv, from outside the checkout, and the installed metadata and module
+      # must both report the version being released. --no-deps keeps this check about the
+      # artefact itself; whether its dependencies resolve is the next step's question.
+      # Exactly one wheel and one sdist, both of that version, may be here: anything else
+      # would be uploaded too.
+      - name: The wheel installs into a clean venv and reports the version
+        run: |
+          ls -l dist
+          test "$(ls dist | wc -l)" = 2
+          ls dist/kaeris_mcp-"$EXPECTED_VERSION"-py3-none-any.whl dist/kaeris_mcp-"$EXPECTED_VERSION".tar.gz
+          python -m venv "$RUNNER_TEMP/clean"
+          # bin/ on the runner; Scripts/ when this step is replayed in Git Bash on Windows.
+          bin="$RUNNER_TEMP/clean/bin"; [ -d "$bin" ] || bin="$RUNNER_TEMP/clean/Scripts"
+          "$bin/python" -m pip install --quiet --no-deps "$PWD/dist/kaeris_mcp-$EXPECTED_VERSION-py3-none-any.whl"
+          cd "$RUNNER_TEMP"
+          meta=$("$bin/python" -c "import importlib.metadata as m; print(m.version('kaeris-mcp'))")
+          mod=$("$bin/python" -c "import kaeris_mcp; print(kaeris_mcp.__version__)")
+          echo "metadata: $meta | module: $mod"
+          test "$meta" = "$EXPECTED_VERSION"
+          test "$mod" = "$EXPECTED_VERSION"
+          ls "$bin" | grep -q '^kaeris-mcp' || { echo "::error::the kaeris-mcp console script was not installed"; exit 1; }
+
+      # The same wheel, installed the way a user installs it: with its dependencies, from
+      # PyPI, into another fresh venv; then the server module must import against the real
+      # MCP SDK and the real `kaeris`. If the declared `kaeris` floor is not on PyPI yet, a
+      # branch or manual run only warns (see the dependency step above); a tag stops.
+      - name: The wheel installs with its dependencies from PyPI and the server imports
+        run: |
+          python -m venv "$RUNNER_TEMP/full"
+          bin="$RUNNER_TEMP/full/bin"; [ -d "$bin" ] || bin="$RUNNER_TEMP/full/Scripts"
+          if ! "$bin/python" -m pip install --quiet "$PWD/dist/kaeris_mcp-$EXPECTED_VERSION-py3-none-any.whl"; then
+            if [ "$IS_RELEASE" = true ]; then
+              echo "::error::kaeris-mcp $EXPECTED_VERSION cannot be installed from PyPI with its dependencies; release them first"
+              exit 1
+            fi
+            echo "::warning::the dependencies of kaeris-mcp $EXPECTED_VERSION are not all on PyPI yet; a tag would stop here"
+            exit 0
+          fi
+          cd "$RUNNER_TEMP"
+          "$bin/python" -c "import kaeris_mcp.server as s; assert hasattr(s, 'mcp'); print('server imports; kaeris', __import__('kaeris').__version__)"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  testpypi:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/kaeris-mcp/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  pypi:
+    needs: build
+    # event_name as well as the ref: a manual run can also be started on a tag, and that must
+    # stay a dry run.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/kaeris-mcp/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      # No username, no password: the action exchanges this job's OIDC token for a
+      # short-lived PyPI upload token and attaches signed attestations by default.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
